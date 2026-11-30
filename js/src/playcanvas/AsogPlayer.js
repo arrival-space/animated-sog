@@ -127,6 +127,11 @@ export class AsogPlayer {
         this.ranges = false;
         /** current clip time (seconds) */
         this.time = 0;
+        /** v2: the clock is held because a segment of the current time has not loaded yet */
+        this.buffering = false;
+        this._held = 0;           // v2: seconds the clip has been held behind getTime() while buffering
+        this._holdAt = null;      // v2: the clip time the first load waits at (the clock stands still until it shows)
+        this._lastWall = NaN;     // getTime() on the last frame
         /** @type {{ fileBytes: number, decodeMs: number, halfOverflow: number, loadMs: number, firstFrameBytes: number, segmentLoads: number } | null} */
         this.stats = null;
         /** @type {{ min: number[], max: number[] } | null} model-space box of most splats' centres (centerBounds; v2: of
@@ -238,7 +243,10 @@ export class AsogPlayer {
         this.ranges = file.reader.ranges;
         if (!this.ranges) this._seq = file.reader;
         this._parts = manifest.segments.map((seg, k) => this._newPart(k, seg));
-        const t = this._clock();
+        // the clock waits where the load started: a running clock would pass the segments while they download (on a
+        // slow network for ever, else the first ones play late with the next still missing)
+        this._holdAt = this._clock();
+        const t = this._holdAt;
         const first = this._parts.filter((p) => timeUntilSegment(p.seg, t, this.duration) === 0);
         const sharedEnd = header.payloadOffset + Math.min(...manifest.segments.map((s) => s.byteOffset));
         const firstBytes = sharedEnd + first.reduce((sum, p) => sum + p.seg.byteLength, 0);
@@ -271,6 +279,9 @@ export class AsogPlayer {
             this._stream().catch(reject);
         });
         this._firstFrame = null;
+        this._lastWall = this.options.getTime();
+        this._held = this._lastWall - this._holdAt; // play on from where the load started
+        this._holdAt = null;
         this.stats.loadMs = performance.now() - t0;
         // frame what moves (the subject), not the shared background, as v1's bounds of all splats mostly do
         const shown = this._parts.filter((p) => p.state === "ready" && p.bounds && timeUntilSegment(p.seg, this._clock(), this.duration) === 0);
@@ -653,13 +664,27 @@ export class AsogPlayer {
     }
 
     _clock() {
+        if (this._holdAt !== null) return this._holdAt;
         const d = this.duration;
-        return ((this.options.getTime() % d) + d) % d;
+        return (((this.options.getTime() - this._held) % d) + d) % d;
     }
 
     _update() {
         this._prevTime = this.time;
+        // v2: a segment of the current time that has not loaded would leave its splats out (the moving person gone, the
+        // room showing the hole where she stood), so the clip waits for it as a video buffers: the clock holds. A jump
+        // of the clock (the first frame, a seek, a loop of getTime) plays from where the clock says.
+        const wall = this.options.getTime();
+        const step = wall - this._lastWall;
+        const running = step >= 0 && step < 1;
+        if (!running) this._held = 0;
+        this._lastWall = wall;
         this.time = this._clock();
+        this.buffering = this.segmented && this._parts.some((p) => p.state !== "ready" && timeUntilSegment(p.seg, this.time, this.duration) === 0);
+        if (this.buffering && running) {
+            this._held += step;
+            this.time = this._clock();
+        }
         this._modelInv.copy(this.entity.getWorldTransform()).invert();
         const now = performance.now();
         const sortDue = this._worker && now >= this._nextSortAt;

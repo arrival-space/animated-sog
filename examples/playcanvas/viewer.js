@@ -115,7 +115,8 @@ function showInfo() {
             const r = p.resident;
             lines.push(`streaming ${p.manifest.segments.length} segments${p.ranges ? " (Range)" : ""}: first frame after `
                 + `${(p.stats.firstFrameBytes / 1e6).toFixed(1)} MB · holding ${r.segments.length} (${r.splats.toLocaleString("en")} splats)`
-                + `${r.loading.length ? ` · loading ${r.loading.join(", ")}` : ""}${p.streamError ? ` · ${p.streamError.message}` : ""}`);
+                + `${r.loading.length ? ` · loading ${r.loading.join(", ")}` : ""}${p.buffering ? " · buffering" : ""}`
+                + `${p.streamError ? ` · ${p.streamError.message}` : ""}`);
         }
     }
     info.textContent = lines.join("\n");
