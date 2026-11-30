@@ -28,7 +28,7 @@ export const HEADER_SIZE = 64;
 /**
  * @typedef {object} AsogManifest
  * @property {"asog"} format
- * @property {1} version
+ * @property {1 | 2} version - 2: streaming segments (format spec 8)
  * @property {number} count
  * @property {{ frameRate: number, durationSeconds: number }} timeline
  * @property {Array<{ global: any, local: any, render?: any }>} clips
@@ -40,7 +40,20 @@ export const HEADER_SIZE = 64;
  * @property {{ min: number, max: number, bits: number }} logsigma
  * @property {{ qp: number, qa: number, sm: number, midO: number, midG: number, mref_samples: number, r_min: number }} motion
  * @property {{ mime: string, byteOffset: number, byteLength: number }} [audio]
- * @property {AsogStreamDesc[]} streams
+ * @property {AsogStreamDesc[]} streams - v2: only the streams every segment shares (shpalette)
+ * @property {AsogSegment[]} [segments] - v2: the segment index
+ */
+
+/**
+ * A v2 segment (format spec 8): splats of some clips, self-contained apart from the shared tables.
+ * @typedef {object} AsogSegment
+ * @property {number[]} clips - clip indices (into manifest.clips) of its splats
+ * @property {number} count - splats
+ * @property {number} timeStart - seconds: the earliest active start of its clips
+ * @property {number} timeEnd - seconds: the latest active end of its clips
+ * @property {number} byteOffset - relative to the payload; its streams lie in [byteOffset, byteOffset + byteLength)
+ * @property {number} byteLength
+ * @property {AsogStreamDesc[]} streams - every per-splat stream, offsets relative to the payload
  */
 
 /**
@@ -69,7 +82,7 @@ export function parseHeader(bytes) {
  */
 export function parseManifest(bytes) {
     const manifest = JSON.parse(new TextDecoder().decode(bytes));
-    if (manifest.format !== "asog" || manifest.version !== 1) {
+    if (manifest.format !== "asog" || (manifest.version !== 1 && manifest.version !== 2)) {
         throw new Error(`asog: unsupported format ${manifest.format} v${manifest.version}`);
     }
     return manifest;

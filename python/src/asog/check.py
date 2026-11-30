@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import decode, sh, trigs
+from . import container, decode, sh, trigs
 from .encode import splat_order
 from .motion import SH_C0, bezier2, bezier4, life_tau, screw
 
@@ -56,11 +56,15 @@ def report(source: str | Path, asog: str | Path) -> dict[str, float]:
     """Errors of `asog` against `source`; position and motion errors in file units x 1e-3 (mm for metre files)."""
     a = decode.read(asog)
     src = trigs.read(source)
-    src = src.take(splat_order(src, a.count))
+    order = splat_order(src, a.count)
+    if a.manifest["version"] == 2:   # v2 holds the same order split by segment (container.segment_rows)
+        flags = src.static[order].astype(np.int64) | (src.clip[order] << 1)
+        order = order[np.concatenate(container.segment_rows(a.manifest, flags))]
+    src = src.take(order)
     pc = lambda x, p: float(np.percentile(x, p))
     r: dict[str, float] = {
         "splats": a.count,
-        "payload_bytes_per_splat": sum(s["byteLength"] for s in a.manifest["streams"]) / a.count,
+        "payload_bytes_per_splat": sum(s["byteLength"] for s in container.stream_entries(a.manifest)) / a.count,
     }
     dyn = np.nonzero(~a.static)[0][::MOTION_SUBSAMPLE]
     if len(dyn):

@@ -128,6 +128,22 @@ def test_evaluate_clip_activity(pair):
     assert f.weights[i] == pytest.approx(1.0)
 
 
+def test_shared_static_clip(tmp_path):
+    """One background for every clip: a static-only clip over the whole timeline next to dynamic-only clips."""
+    source = tmp_path / "shared.trigsbin"
+    synthetic.make_trigsbin(source, shared_static=True)
+    path = tmp_path / "shared.asog"
+    asog.encode(source, path, prune=0)
+    a = asog.read(path)
+    assert a.static.sum() == synthetic.N_STATIC and np.all(a.clip[a.static] == 0) and not a.static[a.clip > 0].any()
+    assert np.bincount(a.clip).tolist() == [synthetic.N_STATIC, synthetic.N_DYNAMIC // 2, synthetic.N_DYNAMIC // 2]
+    for t, live in ((0.5, 1), (1.5, 2)):
+        f = a.evaluate(t)
+        assert np.all(f.weights[a.static] == 1)
+        assert not f.weights[~a.static & (a.clip != live)].any() and f.weights[a.clip == live].any()
+        np.testing.assert_array_equal(f.positions[a.static], a.means[a.static])
+
+
 def test_manifest(synthetic_source, synthetic_asog):
     man, _, audio = container.read(synthetic_asog)
     assert audio is None and "audio" not in man

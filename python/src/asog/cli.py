@@ -1,6 +1,7 @@
 """The `asog` command line.
 
     asog encode <in.trigsbin> <out.asog> [--qp 2] [--qa 8] [--prune 0.3] [--audio sound.mp3] ...
+    asog segment <v1.asog> <v2.asog>
     asog info <file.asog>
     asog check <source.trigsbin> <file.asog>
     asog flipbook stage|train|flip|export|encode|evaluate|run ...
@@ -13,7 +14,7 @@ import logging
 import shlex
 from pathlib import Path
 
-ENCODE_OPTIONS = ("qp", "qa", "prune", "mbits", "tbits", "lsbits", "shk", "level")
+ENCODE_OPTIONS = ("qp", "qa", "prune", "mbits", "tbits", "lsbits", "shk", "level", "streaming")
 STAGE_OPTIONS = ("start", "count", "stride", "rotation")
 TRAIN_OPTIONS = ("fps", "keyframe_stride", "target_count", "steps", "latitude_steps", "image_size", "sigma_t",
                  "recipe", "head_boost", "trainer_args")
@@ -29,6 +30,9 @@ def _encode_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--shk", type=int, default=65536, help="largest SH palette")
     p.add_argument("--level", type=int, default=9, help="zlib level")
     p.add_argument("--audio", type=Path, help="sound file to embed, looped with the clip")
+    p.add_argument("--streaming", action="store_true",
+                   help="write v2: one segment per clip (the whole-timeline clips in one base segment), which "
+                        "players stream and hold only while it plays")
 
 
 def _train_args(p: argparse.ArgumentParser) -> None:
@@ -69,6 +73,12 @@ def _pick(args: argparse.Namespace, names: tuple[str, ...]) -> dict:
 def cmd_encode(args: argparse.Namespace) -> None:
     from .encode import encode
     encode(args.src, args.dst, audio=args.audio, **_pick(args, ENCODE_OPTIONS))
+
+
+def cmd_segment(args: argparse.Namespace) -> None:
+    from .container import to_v2
+    size = to_v2(args.src, args.dst)
+    print(f"wrote {args.dst}: {size / 1e6:.1f} MB")
 
 
 def cmd_info(args: argparse.Namespace) -> None:
@@ -125,6 +135,10 @@ def parser() -> argparse.ArgumentParser:
         p.set_defaults(func=cmd_encode)
 
     encode_parser(sub)
+    p = sub.add_parser("segment", help="rewrite a v1 .asog as v2 (streaming segments): the same quantised splats, split")
+    p.add_argument("src", type=Path)
+    p.add_argument("dst", type=Path)
+    p.set_defaults(func=cmd_segment)
     p = sub.add_parser("info", help="manifest summary and stream sizes")
     p.add_argument("file", type=Path)
     p.set_defaults(func=cmd_info)

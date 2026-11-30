@@ -1,9 +1,10 @@
-"""Encoder: TRiGS runtime (`.trigsbin`) -> Animated SOG (`.asog` v1).
+"""Encoder: TRiGS runtime (`.trigsbin`) -> Animated SOG (`.asog` v1, or v2 with `streaming`).
 
 Steps: drop the least important dynamic splats (`prune`), order the splats (statics first, then by
 0.5 s birth chunk, then by Morton code, which makes neighbouring values similar for delta + zlib), quantise
 the static attributes the way SOG v2 stores them and the motion in the spec's 17-value form, and write the
-streams. The quantisation step of the motion is a displacement of `qp` file-millimetres over a splat's
+streams: all in one set (v1), or split into a segment per clip with the clips that run over the whole timeline
+in one base segment (v2, format.md section 8), which players stream and hold only while they play. The quantisation step of the motion is a displacement of `qp` file-millimetres over a splat's
 visible life, not a velocity, so long-lived slow splats and short fast ones get the same spatial accuracy.
 """
 
@@ -66,9 +67,17 @@ def splat_order(src: trigs.TrigsRuntime, count: int) -> np.ndarray:
     return kept[np.lexsort((code, chunk))]
 
 
+def stream_sizes(manifest: dict) -> dict[str, int]:
+    """Bytes per stream name, summed over a v2 file's segments."""
+    out: dict[str, int] = {}
+    for e in container.stream_entries(manifest):
+        out[e["name"]] = out.get(e["name"], 0) + e["byteLength"]
+    return out
+
+
 def encode(src: str | Path, dst: str | Path, *, qp: float = 2.0, qa: float = 8.0, prune: float = 0.3,
            mbits: int = 14, tbits: int = 11, lsbits: int = 8, shk: int = 65536, level: int = 9,
-           audio: str | Path | None = None) -> EncodeStats:
+           audio: str | Path | None = None, streaming: bool = False) -> EncodeStats:
     """Encode the `.trigsbin` file `src` to the `.asog` file `dst`.
 
     qp:     motion step, file units x 1e-3 of displacement over a splat's visible life
@@ -80,6 +89,7 @@ def encode(src: str | Path, dst: str | Path, *, qp: float = 2.0, qa: float = 8.0
     shk:    largest SH palette (the palette has about one entry per 16 splats)
     level:  zlib level
     audio:  sound file to embed (mp3, ogg, ...), looped with the clip by players
+    streaming: write v2 (format.md section 8): one segment per clip, the whole-timeline clips in a base segment
     """
     t0 = time.time()
     source = trigs.read(src)
@@ -89,8 +99,14 @@ def encode(src: str | Path, dst: str | Path, *, qp: float = 2.0, qa: float = 8.0
     log.info(f"{source.count} splats, kept {count}, SH coeffs {0 if s.shN is None else s.shN.shape[1]} ({time.time() - t0:.0f} s)")
     n = count
     streams: list[container.Stream] = []
+    arrays: dict[str, np.ndarray] = {}   # v2: the integer arrays, coded per segment at the end
+    deltas: dict[str, bool | None] = {}
 
     def add(name: str, values: np.ndarray, delta: bool | None = None) -> None:
+        if streaming:
+            arrays[name] = np.asarray(values).reshape(len(values), -1).astype(np.int64)
+            deltas[name] = delta
+            return
         st = container.encode_stream(name, values, delta=delta, level=level)
         streams.append(st)
         log.info(f"  {name:10s} {st.desc['channels']} ch, {st.desc['planes']} planes, delta {int(st.desc['delta'])}: "
@@ -177,7 +193,14 @@ def encode(src: str | Path, dst: str | Path, *, qp: float = 2.0, qa: float = 8.0
     if audio is not None:
         ext = Path(audio).suffix.lstrip(".").lower()
         sound = (Path(audio).read_bytes(), AUDIO_MIME.get(ext, f"audio/{ext}"))
-    total = container.write(dst, manifest, streams, sound)
-    stats = EncodeStats(source.count, n, total, {st.desc["name"]: len(st.data) for st in streams}, time.time() - t0)
+    if streaming:
+        total = container.write_v2(dst, manifest, arrays, sound, level=level, deltas=deltas)
+        with open(dst, "rb") as f:
+            stream_bytes = stream_sizes(container.read_manifest(f)[0])
+        log.info("  " + ", ".join(f"{k} {v / n:.2f}" for k, v in stream_bytes.items()) + " B/splat")
+    else:
+        total = container.write(dst, manifest, streams, sound)
+        stream_bytes = {st.desc["name"]: len(st.data) for st in streams}
+    stats = EncodeStats(source.count, n, total, stream_bytes, time.time() - t0)
     log.info(f"wrote {dst}: {total / 1e6:.1f} MB, {total / n:.2f} B/splat ({stats.seconds:.0f} s)")
     return stats

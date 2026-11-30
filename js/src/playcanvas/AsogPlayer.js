@@ -6,14 +6,25 @@
  * through the engine's GSplatSogResource (SOG v2, SH included); the motion runs in a work-buffer
  * modifier (chunks.js) re-evaluated every frame from two motion textures.
  *
+ * A v1 file is one resource. A v2 file (streaming segments, format spec 8) is one resource per segment:
+ * the player reads the shared tables (SH palette, soundtrack) first, then keeps loading the segments the
+ * clock reaches within `lookahead` seconds, most urgent first: by HTTP Range requests when the server
+ * answers them, else front to back from one download (a new one when the loop wraps). A segment joins the
+ * scene `preroll` seconds before it starts (its splats have weight 0 until then) and is freed once it has
+ * played, so only the segments of now and the next few seconds are in memory. load() resolves when the
+ * segments of the current time are shown; a segment that is late (slow network, a seek) is simply missing
+ * until it arrives, the others keep playing.
+ *
  * Depth order: on WebGPU the engine sorts the moved work buffer on the GPU by itself. WebGL 2 sorts
  * on the CPU from resource.centers, which a worker re-evaluates for the current time (core
- * sortWorkerSource) and swaps in (centersVersion).
+ * sortWorkerSource) and swaps in (centersVersion); segments without moving splats keep their centres.
  *
  * The clip is shown y up: the player's entity is rotated 180° about z (TRiGS files are y down).
  */
 import * as pc from "playcanvas";
-import { openAsog, decodeAsog } from "../core/decode.js";
+import { decodeAsog, decodeSegment, decodeShared, openAsog } from "../core/decode.js";
+import { openRange, openReader } from "../core/reader.js";
+import { isWholeTimeline, timeUntilSegment } from "../core/segments.js";
 import { centerBounds } from "../core/splats.js";
 import { sortWorkerSource } from "../core/worker.js";
 import { ASOG_CHUNK_GLSL, ASOG_CHUNK_WGSL } from "./chunks.js";
@@ -23,7 +34,11 @@ const AUDIO_MAX_DRIFT = 0.06;          // seconds the sound may drift from the c
 // WebGL: the engine copies all centres (12 bytes a splat) for its sort worker on every update; at ~1 GB/s
 // (3M splats every frame) that allocation fails, the frame's splat update is lost and the sorter has no
 // centres. Updates are paced to this many bytes a second: every frame up to ~300k splats, ~6/s at 3M.
+// Each update is also a new engine world state and sort job, so none is made while the engine's sorter
+// has more than one job: faster updates queue jobs without end (each state holding its resources).
 const CENTERS_COPY_RATE = 240e6;
+const IDLE_MS = 50;     // v2: how often the loader looks again when there is nothing to load
+const RETRY_MS = 2000;  // v2: wait before loading a segment again whose load failed
 
 const PIXEL_FORMATS = {
     rgba8: pc.PIXELFORMAT_RGBA8,
@@ -44,8 +59,31 @@ const PIXEL_FORMATS = {
  * @property {number} [refDistance] - positional: full volume within (default 3)
  * @property {number} [maxDistance] - positional: silent beyond (default 30)
  * @property {number[]} [layers] - layer ids for the gsplat component (default: the component's default)
- * @property {(progress: number) => void} [onProgress] - download progress 0..1 (when the size is known)
+ * @property {(progress: number) => void} [onProgress] - load progress 0..1: of the file (v1), of the bytes
+ *   the first frame needs (v2)
  * @property {string} [name] - asset name (default "asog")
+ * @property {number} [lookahead] - v2: load the segments that start within this many seconds (default 4)
+ * @property {number} [preroll] - v2: add a segment to the scene this many seconds before it starts (default 0.5)
+ */
+
+/**
+ * One GSplat resource: a whole v1 file, or one v2 segment.
+ * @typedef {object} Part
+ * @property {number} index - the segment (0 for a v1 file)
+ * @property {{ timeStart: number, timeEnd: number, count: number, byteOffset?: number, byteLength?: number }} seg
+ * @property {"idle" | "loading" | "ready"} state
+ * @property {number} retryAt - performance.now() before which a failed load is not tried again
+ * @property {pc.Entity | null} entity
+ * @property {pc.Asset | null} asset
+ * @property {any} sog - GSplatSogData while it is built (owns the SOG textures until the resource does)
+ * @property {pc.Texture[]} textures - the motion textures
+ * @property {import("../core/reader.js").ByteReader | null} reader - its own (Range) reader while loading
+ * @property {{ min: number[], max: number[] } | null} bounds
+ * @property {boolean} moving - WebGL: has dynamic splats, so the worker re-evaluates its centres
+ * @property {number} sortId - worker id of its centres (0: none)
+ * @property {boolean} sortBusy
+ * @property {number} sortTime - the time of the centres last asked of the worker
+ * @property {ArrayBuffer | null} spare - the centres buffer the worker gives back between jobs
  */
 
 export class AsogPlayer {
@@ -73,6 +111,7 @@ export class AsogPlayer {
         this.options = {
             getTime: () => performance.now() / 1000,
             audio: true, volume: 1, positional: true, refDistance: 3, maxDistance: 30, name: "asog",
+            lookahead: 4, preroll: 0.5,
             ...options,
         };
         /** @type {pc.Entity | null} the clip's entity (child of the parent passed to load) */
@@ -80,13 +119,21 @@ export class AsogPlayer {
         /** @type {import("../core/container.js").AsogManifest | null} */
         this.manifest = null;
         this.duration = 0;
+        /** splats in the whole file */
         this.numSplats = 0;
+        /** a v2 file, played segment by segment */
+        this.segmented = false;
+        /** v2: the server answers Range requests (else the segments are read front to back) */
+        this.ranges = false;
         /** current clip time (seconds) */
         this.time = 0;
-        /** @type {{ fileBytes: number, decodeMs: number, halfOverflow: number, loadMs: number } | null} */
+        /** @type {{ fileBytes: number, decodeMs: number, halfOverflow: number, loadMs: number, firstFrameBytes: number, segmentLoads: number } | null} */
         this.stats = null;
-        /** @type {{ min: number[], max: number[] } | null} model-space box of most splats' centres (centerBounds) */
+        /** @type {{ min: number[], max: number[] } | null} model-space box of most splats' centres (centerBounds; v2: of
+         *  the moving segments shown first, or of the first segments if none moves) */
         this.bounds = null;
+        /** @type {Error | null} v2: the last failed segment load (it is tried again) */
+        this.streamError = null;
         /** soundtrack: the drift from the clip measured on the last frame (seconds), and the seeks made */
         this.audioDrift = 0;
         this.audioSeeks = 0;
@@ -95,21 +142,30 @@ export class AsogPlayer {
 
         this._abort = new AbortController();
         this._destroyed = false;
-        /** @type {pc.Texture[]} textures this player owns (the SOG textures belong to the resource) */
+        this._started = false;
+        /** @type {Part[]} */
+        this._parts = [];
+        /** @type {pc.Texture[]} player-wide textures (clip table, v2 SH palette) */
         this._textures = [];
-        this._sog = null;
-        this._asset = null;
+        this._file = null;
+        this._source = null;
+        this._seq = null;         // v2 without Range: the front-to-back reader
+        this._shTex = null;       // v2: the SH palette every segment shares
+        this._clipTex = null;
         this._audioAsset = null;
         this._audioSlot = null;
         this._audioTarget = 0;    // the sound position asked for on the last frame
         this._worker = null;
-        this._sortSpare = null; // the centres buffer the worker gives back between jobs
-        this._sortBusy = false;
-        this._sortTime = NaN;     // the time of the centres last asked of the worker
+        this._sortIds = 0;
+        /** @type {Map<number, Part>} */
+        this._sortParts = new Map();
         this._nextSortAt = 0;     // performance.now() before which no new centres are asked for (CENTERS_COPY_RATE)
         this._prevTime = NaN;
         this._modelInv = new pc.Mat4();
         this._onUpdate = this._update.bind(this);
+        this._firstFrame = null;  // v2: { resolve, reject } until the segments of the current time are ready
+        this._onPartProgress = (part, progress) => {}; // v2: load progress of the first frame's segments
+        this._onPartDone = (part) => {};
     }
 
     /**
@@ -130,90 +186,363 @@ export class AsogPlayer {
 
     async _load(source, parent) {
         const t0 = performance.now();
-        const device = this.app.graphicsDevice;
-        const signal = this._abort.signal;
-        const file = await openAsog(source, { onProgress: this.options.onProgress });
+        const onProgress = this.options.onProgress;
+        // v1 reports the file's download; v2 its own progress (the bytes of the first frame)
+        const file = await openAsog(source, { onProgress: onProgress && ((p) => this.segmented || onProgress(p)) });
         const { manifest } = file;
+        this._file = file;
+        this._source = source;
         this.manifest = manifest;
         this.duration = manifest.timeline.durationSeconds;
         this.numSplats = manifest.count;
+        this.segmented = manifest.version === 2;
 
+        this.entity = new pc.Entity("AsogClip", this.app); // the app, not the last one created: pages may run several
+        this.entity.setLocalEulerAngles(0, 0, 180);
+        parent.addChild(this.entity);
+        this._clipTex = this._makeTexture("asogClips", 2, manifest.clips.length, pc.PIXELFORMAT_RGBA32F);
+        this._textures.push(this._clipTex);
+
+        const audio = this.segmented ? await this._loadSegmented(file, t0) : await this._loadWhole(file, t0);
+        this._started = true;
+        this._update();
+        this.app.on("update", this._onUpdate);
+        if (audio) {
+            try {
+                await this._startAudio(audio.data);
+            } catch (e) {
+                this.audioError = e;
+            }
+        }
+    }
+
+    // v1: the whole file is one resource
+    async _loadWhole(file, t0) {
+        const part = this._newPart(0, { timeStart: 0, timeEnd: this.duration, count: file.manifest.count });
+        this._parts = [part];
+        part.state = "loading";
+        const data = await this._buildPart(part, (options) => decodeAsog(file, {
+            ...options, audio: this.options.audio && !!this.app.systems.sound,
+        }));
+        part.state = "ready";
+        await this._upload(this._clipTex, data.clips);
+        this.bounds = part.bounds;
+        this.stats = { ...data.stats, loadMs: performance.now() - t0, firstFrameBytes: data.stats.fileBytes, segmentLoads: 1 };
+        return data.audio;
+    }
+
+    // v2: the shared tables, then the segments the clock needs, until those of the current time are ready
+    async _loadSegmented(file, t0) {
+        const { manifest, header } = file;
+        const signal = this._abort.signal;
+        this.ranges = file.reader.ranges;
+        if (!this.ranges) this._seq = file.reader;
+        this._parts = manifest.segments.map((seg, k) => this._newPart(k, seg));
+        const t = this._clock();
+        const first = this._parts.filter((p) => timeUntilSegment(p.seg, t, this.duration) === 0);
+        const sharedEnd = header.payloadOffset + Math.min(...manifest.segments.map((s) => s.byteOffset));
+        const firstBytes = sharedEnd + first.reduce((sum, p) => sum + p.seg.byteLength, 0);
+        let doneBytes = 0;
+        const progress = (bytes) => this.options.onProgress?.(Math.min(1, (doneBytes + bytes) / firstBytes));
+        this._onPartProgress = (part, p) => first.includes(part) && progress(p * part.seg.byteLength);
+        this._onPartDone = (part) => {
+            if (!first.includes(part)) return;
+            doneBytes += part.seg.byteLength;
+            progress(0);
+        };
+
+        const shared = await decodeShared(file, {
+            signal,
+            audio: this.options.audio && !!this.app.systems.sound,
+            onArray: async (name, array, { width, height, format }) => {
+                this._shTex = this._makeTexture(name, width, height, PIXEL_FORMATS[format]);
+                this._textures.push(this._shTex);
+                await this._upload(this._shTex, array);
+            },
+        });
+        doneBytes = sharedEnd;
+        progress(0);
+        if (this.ranges) file.reader.cancel(); // the segments come by Range requests
+        await this._upload(this._clipTex, shared.clips);
+        this.stats = { ...shared.stats, loadMs: 0, firstFrameBytes: firstBytes, segmentLoads: 0 };
+
+        await new Promise((resolve, reject) => {
+            this._firstFrame = { resolve, reject };
+            this._stream().catch(reject);
+        });
+        this._firstFrame = null;
+        this.stats.loadMs = performance.now() - t0;
+        // frame what moves (the subject), not the shared background, as v1's bounds of all splats mostly do
+        const shown = this._parts.filter((p) => p.state === "ready" && p.bounds && timeUntilSegment(p.seg, this._clock(), this.duration) === 0);
+        const moving = shown.filter((p) => !isWholeTimeline(p.seg, this.duration));
+        const boxes = (moving.length ? moving : shown).map((p) => p.bounds);
+        if (boxes.length) {
+            this.bounds = {
+                min: [0, 1, 2].map((c) => Math.min(...boxes.map((b) => b.min[c]))),
+                max: [0, 1, 2].map((c) => Math.max(...boxes.map((b) => b.max[c]))),
+            };
+        }
+        return shared.audio;
+    }
+
+    // v2 loader: frees what has played, loads the most urgent segment the clock reaches within `lookahead`
+    async _stream() {
+        while (!this._destroyed) {
+            const t = this._clock();
+            const now = performance.now();
+            for (const part of this._parts) {
+                if (part.state === "ready" && !this._wanted(part, t)) this._release(part);
+            }
+            // the most urgent; front to back (no Range), the first one still ahead of the download if any
+            let next = null, ahead = null, best = Infinity;
+            const position = this._seq?.position ?? Infinity;
+            for (const part of this._parts) {
+                if (part.state !== "idle" || now < part.retryAt || !this._wanted(part, t)) continue;
+                const until = timeUntilSegment(part.seg, t, this.duration);
+                if (until < best) {
+                    best = until;
+                    next = part;
+                }
+                if (!this.ranges && this._start(part) >= position && (!ahead || part.seg.byteOffset < ahead.seg.byteOffset)) ahead = part;
+            }
+            next = ahead ?? next;
+            if (!next) {
+                this._checkFirstFrame(t);
+                await new Promise((resolve) => setTimeout(resolve, IDLE_MS));
+                continue;
+            }
+            if (ahead) {
+                // skip one segment at a time, so what is needed is decided again while the download runs on
+                const boundary = Math.min(...this._parts.map((p) => this._start(p)).filter((s) => s > position));
+                if (boundary < this._start(ahead)) {
+                    try {
+                        await this._seq.read(boundary, 0);
+                    } catch (e) {
+                        if (this._destroyed) return;
+                        this._seq?.cancel();
+                        this._seq = null;
+                        this.streamError = e;
+                    }
+                    continue;
+                }
+            }
+            try {
+                await this._loadSegment(next);
+                this.stats.segmentLoads++;
+                this._onPartDone(next);
+            } catch (e) {
+                this._discardBuild(next);
+                if (this._destroyed) return;
+                if (this._wanted(next, this._clock())) {
+                    // still needed: a real failure, not a load cancelled by a seek
+                    this.streamError = e;
+                    next.retryAt = performance.now() + RETRY_MS;
+                    if (this._firstFrame) throw e;
+                }
+            }
+            this._checkFirstFrame(this._clock());
+        }
+    }
+
+    _checkFirstFrame(t) {
+        if (this._firstFrame && this._parts.every((p) => p.state === "ready" || timeUntilSegment(p.seg, t, this.duration) > 0)) {
+            this._firstFrame.resolve();
+        }
+    }
+
+    _wanted(part, t) {
+        return timeUntilSegment(part.seg, t, this.duration) <= this.options.lookahead;
+    }
+
+    // file position of a segment's first byte
+    _start(part) {
+        return this._file.header.payloadOffset + part.seg.byteOffset;
+    }
+
+    async _loadSegment(part) {
+        part.state = "loading";
+        const start = this._start(part);
+        let reader;
+        if (this.ranges) {
+            reader = await openRange(this._source, start, part.seg.byteLength, {
+                fetchOptions: { signal: this._abort.signal },
+                onProgress: (p) => this._onPartProgress(part, p),
+            });
+            part.reader = reader;
+        } else {
+            if (!this._seq || this._seq.position > start) {
+                // behind the download (the loop wrapped, or a seek back): download the file again
+                this._seq?.cancel();
+                this._seq = null;
+                this._seq = await openReader(this._source, { fetchOptions: { signal: this._abort.signal } });
+            }
+            reader = this._seq;
+        }
+        try {
+            if (part.seg.count > 0) {
+                const data = await this._buildPart(part, (options) => decodeSegment(this._file, part.index, { ...options, reader }), this._shTex);
+                this.stats.decodeMs += data.stats.decodeMs;
+                this.stats.halfOverflow += data.stats.halfOverflow;
+            }
+        } catch (e) {
+            if (reader === this._seq) {
+                this._seq.cancel(); // stopped part-way: the next load downloads again
+                this._seq = null;
+            }
+            throw e;
+        } finally {
+            if (part.reader) part.reader.cancel();
+            part.reader = null;
+        }
+        part.state = "ready";
+    }
+
+    /**
+     * @param {number} index
+     * @param {Part["seg"]} seg
+     * @returns {Part}
+     */
+    _newPart(index, seg) {
+        return {
+            index, seg, state: "idle", retryAt: 0, entity: null, asset: null, sog: null, textures: [], reader: null,
+            bounds: null, moving: false, sortId: 0, sortBusy: false, sortTime: NaN, spare: null,
+        };
+    }
+
+    /**
+     * Decodes a part (decode: decodeAsog or decodeSegment with the given options), uploads its textures as
+     * they complete and makes its resource and entity (disabled: _update adds it to the scene).
+     * @param {Part} part
+     * @param {(options: import("../core/decode.js").AsogDecodeOptions) => Promise<import("../core/decode.js").AsogData>} decode
+     * @param {pc.Texture | null} [shTex] - the shared SH palette (v2)
+     */
+    async _buildPart(part, decode, shTex = null) {
+        const device = this.app.graphicsDevice;
+        const manifest = this.manifest;
+        const n = part.seg.count;
         // only WebGL's CPU sorter needs the centres and the motion on the CPU (in the worker)
         const cpuSort = !device.isWebGPU;
         const sog = new pc.GSplatSogData();
-        sog.meta = { version: 2, count: manifest.count, means: manifest.means, scales: manifest.scales, sh0: manifest.sh0, shN: manifest.shN };
-        sog.numSplats = manifest.count;
-        this._sog = sog;
+        sog.meta = { version: 2, count: n, means: manifest.means, scales: manifest.scales, sh0: manifest.sh0, shN: manifest.shN };
+        sog.numSplats = n;
+        part.sog = sog;
         /** @type {Record<string, pc.Texture>} */
         const motion = {};
-        const data = await decodeAsog(file, {
-            signal,
-            audio: this.options.audio && !!this.app.systems.sound,
+        const data = await decode({
+            signal: this._abort.signal,
             keep: cpuSort ? ["centers", "motionA", "motionB"] : [],
             onArray: async (name, array, { width, height, format }) => {
                 if (name === "centers") {
-                    this.bounds = centerBounds(/** @type {Float32Array} */ (array));
+                    part.bounds = centerBounds(/** @type {Float32Array} */ (array));
                     return;
                 }
-                const own = name === "motionA" || name === "motionB";
-                const tex = this._makeTexture(name, width, height, PIXEL_FORMATS[format], own);
-                if (own) motion[name] = tex;
-                else sog[name] = tex;
+                const tex = this._makeTexture(name, width, height, PIXEL_FORMATS[format]);
+                if (name === "motionA" || name === "motionB") {
+                    motion[name] = tex;
+                    part.textures.push(tex);
+                } else {
+                    sog[name] = tex;
+                }
                 await this._upload(tex, array);
             },
         });
         if (this._destroyed) throw new Error("AsogPlayer destroyed while loading");
 
+        if (shTex) sog.sh_centroids = shTex;
         sog.shBands = pc.GSplatSogData.calcBands(sog.sh_centroids?.width);
         sog.prepareCodebook();
         const resource = new pc.GSplatSogResource(device, sog, { prepareCenters: false });
-        this._sog = null; // the resource owns the SOG textures now
-        this._asset = new pc.Asset(this.options.name, "gsplat", null);
-        this._asset.resource = resource;
-        this._asset.loaded = true;
-        this.app.assets.add(this._asset);
+        part.sog = null; // the resource owns the SOG textures now
+        part.asset = new pc.Asset(`${this.options.name}-${part.index}`, "gsplat", null);
+        part.asset.resource = resource;
+        part.asset.loaded = true;
+        this.app.assets.add(part.asset);
 
-        const clipTex = this._makeTexture("asogClips", 2, manifest.clips.length, pc.PIXELFORMAT_RGBA32F, true);
-        await this._upload(clipTex, data.clips);
-
-        this.entity = new pc.Entity("AsogClip", this.app); // the app, not the last one created: pages may run several
-        this.entity.setLocalEulerAngles(0, 0, 180);
-        parent.addChild(this.entity);
-        this.entity.addComponent("gsplat", {
-            asset: this._asset,
+        const entity = new pc.Entity(`AsogSegment${part.index}`, this.app);
+        entity.enabled = false;
+        entity.addComponent("gsplat", {
+            asset: part.asset,
             unified: true,
             ...(this.options.layers ? { layers: this.options.layers } : {}),
         });
-        const gs = this.entity.gsplat;
+        const gs = entity.gsplat;
         gs.setWorkBufferModifier({ glsl: ASOG_CHUNK_GLSL, wgsl: ASOG_CHUNK_WGSL });
         gs.setParameter("uAsogA", motion.motionA);
         gs.setParameter("uAsogB", motion.motionB);
-        gs.setParameter("uAsogClips", clipTex);
+        gs.setParameter("uAsogClips", this._clipTex);
         gs.workBufferUpdate = pc.WORKBUFFER_UPDATE_ALWAYS;
+        this.entity.addChild(entity);
+        part.entity = entity;
 
         if (cpuSort) {
-            const n = this.numSplats;
             resource.centers = data.centers;
-            this._worker = new Worker(URL.createObjectURL(new Blob([sortWorkerSource()], { type: "application/javascript" })));
-            this._worker.onmessage = (e) => this._onSorted(e.data);
-            const canonical = data.centers.slice();
-            const clips = data.clips.slice();
-            this._worker.postMessage({
-                init: true, n, centers: canonical.buffer, A: data.motion.A.buffer, B: data.motion.B.buffer, clips: clips.buffer,
-            }, [canonical.buffer, data.motion.A.buffer, data.motion.B.buffer, clips.buffer]);
-            this._sortSpare = new Float32Array(n * 3).buffer;
-        }
-
-        this.stats = { ...data.stats, loadMs: performance.now() - t0 };
-        this._update();
-        this.app.on("update", this._onUpdate);
-        if (data.audio) {
-            try {
-                await this._startAudio(data.audio.data);
-            } catch (e) {
-                this.audioError = e;
+            const A = data.motion.A;
+            for (let i = 0; i < n && !part.moving; i++) part.moving = (A[i * 4 + 3] & 0x10000) === 0;
+            if (part.moving) {
+                if (!this._worker) {
+                    this._worker = new Worker(URL.createObjectURL(new Blob([sortWorkerSource()], { type: "application/javascript" })));
+                    this._worker.onmessage = (e) => this._onSorted(e.data);
+                }
+                part.sortId = ++this._sortIds;
+                this._sortParts.set(part.sortId, part);
+                const canonical = data.centers.slice();
+                const clips = data.clips.slice();
+                this._worker.postMessage({
+                    init: true, id: part.sortId, n, centers: canonical.buffer, A: A.buffer, B: data.motion.B.buffer, clips: clips.buffer,
+                }, [canonical.buffer, A.buffer, data.motion.B.buffer, clips.buffer]);
+                part.spare = new Float32Array(n * 3).buffer;
             }
         }
+        return data;
+    }
+
+    // a failed or cancelled build: free what it made
+    _discardBuild(part) {
+        part.reader?.cancel();
+        part.reader = null;
+        part.sog?.destroy();
+        part.sog = null;
+        if (part.entity || part.asset) this._release(part);
+        for (const t of part.textures) t.destroy();
+        part.textures = [];
+        part.state = "idle";
+    }
+
+    // takes a part out of the scene now and frees it two frames later (see destroy()); it can load again
+    _release(part) {
+        const { entity, asset, textures, sortId } = part;
+        Object.assign(part, {
+            state: "idle", entity: null, asset: null, textures: [], bounds: null, moving: false,
+            sortId: 0, sortBusy: false, sortTime: NaN, spare: null,
+        });
+        if (sortId) {
+            this._sortParts.delete(sortId);
+            this._worker?.postMessage({ release: true, id: sortId });
+        }
+        entity?.parent?.removeChild(entity);
+        this.app.once("frameend", () => this.app.once("frameend", () => this._free(entity, asset, textures)));
+    }
+
+    _free(entity, asset, textures) {
+        entity?.destroy();
+        if (asset) {
+            const data = asset.resource?.gsplatData;
+            if (data && data.sh_centroids === this._shTex) data.sh_centroids = null; // shared: freed with the player
+            asset.unload();
+            this.app.assets.remove(asset);
+        }
+        for (const t of textures) t.destroy();
+    }
+
+    /** v2: the segments in memory now (decoded, with their textures), and their splats */
+    get resident() {
+        const ready = this._parts.filter((p) => p.state === "ready");
+        return {
+            segments: ready.map((p) => p.index),
+            inScene: ready.filter((p) => p.entity?.enabled).map((p) => p.index),
+            splats: ready.reduce((sum, p) => sum + p.seg.count, 0),
+            loading: this._parts.filter((p) => p.state === "loading").map((p) => p.index),
+        };
     }
 
     /** soundtrack volume */
@@ -290,9 +619,8 @@ export class AsogPlayer {
         }
     }
 
-    // own: destroyed with the player; the SOG textures belong to their resource
-    _makeTexture(name, width, height, format, own) {
-        const tex = new pc.Texture(this.app.graphicsDevice, {
+    _makeTexture(name, width, height, format) {
+        return new pc.Texture(this.app.graphicsDevice, {
             name, width, height, format,
             mipmaps: false,
             minFilter: pc.FILTER_NEAREST,
@@ -300,8 +628,6 @@ export class AsogPlayer {
             addressU: pc.ADDRESS_CLAMP_TO_EDGE,
             addressV: pc.ADDRESS_CLAMP_TO_EDGE,
         });
-        if (own) this._textures.push(tex);
-        return tex;
     }
 
     // Uploads a texture's whole RGBA data. The texture keeps no CPU copy (that would only serve a
@@ -326,42 +652,68 @@ export class AsogPlayer {
         }
     }
 
-    _update() {
+    _clock() {
         const d = this.duration;
+        return ((this.options.getTime() % d) + d) % d;
+    }
+
+    _update() {
         this._prevTime = this.time;
-        this.time = ((this.options.getTime() % d) + d) % d;
-        const gs = this.entity.gsplat;
-        gs.setParameter("uAsogTime", this.time);
+        this.time = this._clock();
         this._modelInv.copy(this.entity.getWorldTransform()).invert();
-        gs.setParameter("uAsogModelInv", this._modelInv.data);
-        // new centres only when the time moved (the sorter re-sorts camera moves by itself)
         const now = performance.now();
-        if (this._worker && !this._sortBusy && this.time !== this._sortTime && now >= this._nextSortAt && this._usesCpuSorter()) {
-            this._sortBusy = true;
-            this._sortTime = this.time;
-            this._nextSortAt = now + this.numSplats * 12 / CENTERS_COPY_RATE * 1000;
-            const out = this._sortSpare;
-            this._sortSpare = null;
-            this._worker.postMessage({ time: this.time, out }, [out]);
+        const sortDue = this._worker && now >= this._nextSortAt;
+        let sortBytes = 0;
+        for (const part of this._parts) {
+            // a Range load that a seek made unnecessary
+            if (part.state === "loading" && part.reader && !this._wanted(part, this.time)) part.reader.cancel();
+            if (part.state !== "ready" || !part.entity) continue;
+            if (this.segmented && !this._wanted(part, this.time)) {
+                this._release(part); // played (the loader does it too, but only between two loads)
+                continue;
+            }
+            const show = timeUntilSegment(part.seg, this.time, this.duration) <= this.options.preroll;
+            if (part.entity.enabled !== show) part.entity.enabled = show;
+            if (!show) continue;
+            const gs = part.entity.gsplat;
+            gs.setParameter("uAsogTime", this.time);
+            gs.setParameter("uAsogModelInv", this._modelInv.data);
+            // new centres only when the time moved (the sorter re-sorts camera moves by itself)
+            if (sortDue && part.moving && !part.sortBusy && this.time !== part.sortTime && this._cpuSorterIdle(part)) {
+                part.sortBusy = true;
+                part.sortTime = this.time;
+                const out = part.spare;
+                part.spare = null;
+                this._worker.postMessage({ id: part.sortId, time: this.time, out }, [out]);
+                sortBytes += part.seg.count * 12;
+            }
         }
+        if (sortBytes) this._nextSortAt = now + sortBytes / CENTERS_COPY_RATE * 1000;
         if (this._audioSlot) this._syncAudio();
     }
 
-    // Is a CPU sorter drawing this splat? (engine internals: the unified renderer's sorter for each camera and layer)
-    _usesCpuSorter() {
-        const id = this._asset.resource.id;
+    // Is a CPU sorter drawing this part, and has none of those that do more than one sort job? (engine internals: the
+    // unified renderer's sorter for each camera and layer)
+    _cpuSorterIdle(part) {
+        const id = part.asset.resource.id;
+        let used = false;
         for (const camData of this.app.renderer.gsplatDirector?.camerasMap?.values() ?? []) {
             for (const layerData of camData.layersMap?.values() ?? []) {
-                if (layerData.gsplatManager?.cpuSorter?.centersSet?.has(id)) return true;
+                const sorter = layerData.gsplatManager?.cpuSorter;
+                if (!sorter?.centersSet?.has(id)) continue;
+                if (sorter.jobsInFlight > 1) return false;
+                used = true;
             }
         }
-        return false;
+        return used;
     }
 
-    _onSorted({ out }) {
-        this._sortBusy = false;
-        this._sortSpare = out;
-        const res = this._asset?.resource;
+    _onSorted({ id, out }) {
+        const part = this._sortParts.get(id);
+        if (!part) return; // released meanwhile
+        part.sortBusy = false;
+        part.spare = out;
+        const res = part.asset?.resource;
         if (!res) return;
         res.centers.set(new Float32Array(out));
         res.centersVersion++;
@@ -372,22 +724,29 @@ export class AsogPlayer {
         if (this._destroyed) return;
         this._destroyed = true;
         this._abort.abort(new Error("AsogPlayer destroyed while loading"));
+        this._firstFrame?.reject(new Error("AsogPlayer destroyed while loading"));
         this.app.off("update", this._onUpdate);
         this._worker?.terminate();
         this._worker = null;
+        this._seq?.cancel();
+        this._file?.reader.cancel();
         this._audioSlot = null;
-        const { entity, _asset: asset, _audioAsset: audioAsset, _sog: sog } = this;
+        const { entity, _audioAsset: audioAsset } = this;
+        const parts = this._parts.map((p) => {
+            p.reader?.cancel();
+            p.sog?.destroy(); // SOG textures made before the resource was
+            const owned = [p.entity, p.asset, p.textures];
+            Object.assign(p, { sog: null, entity: null, asset: null, textures: [] });
+            return owned;
+        });
         const textures = this._textures;
-        this.entity = this._asset = this._audioAsset = this._sog = null;
+        this.entity = this._audioAsset = null;
+        this._parts = [];
         this._textures = [];
         const release = () => {
+            for (const [e, a, t] of parts) this._free(e, a, t);
             entity?.destroy();
             if (audioAsset) this.app.assets.remove(audioAsset);
-            if (asset) {
-                asset.unload();
-                this.app.assets.remove(asset);
-            }
-            sog?.destroy(); // SOG textures made before the resource was
             for (const t of textures) t.destroy();
         };
         if (!entity) {

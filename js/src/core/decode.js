@@ -1,5 +1,10 @@
 /**
  * Decodes an .asog file into GPU-ready arrays (layout.js), one stream at a time while it downloads.
+ *
+ * v2 files (format spec 8) decode by part: decodeShared() reads the tables every segment shares (the SH
+ * palette) and the soundtrack, decodeSegment() one segment's splats as a self-contained AsogData (its own
+ * SOG textures and motion; the global clip table). decodeAsog() decodes a whole file of either version into
+ * one AsogData, a v2 file's segments one after the other.
  */
 import { HEADER_SIZE, parseHeader, parseManifest, shBandsFromCoeffs } from "./container.js";
 import {
@@ -15,7 +20,7 @@ import { decodeChannel } from "./planes.js";
 import { openReader } from "./reader.js";
 import { createPacer, free } from "./util.js";
 
-/** The streams every v1 file has (the two SH streams are optional). */
+/** The streams every v1 file and every v2 segment has (the SH streams are optional). */
 const REQUIRED_STREAMS = ["means", "quats", "quatmode", "scales", "sh0", "opacity", "mu", "logsigma", "anchor", "omega", "g", "flags"];
 
 /** Streams whose decoding reads what another stream decoded. */
@@ -40,6 +45,7 @@ const ARRAY_STREAMS = {
  * @property {import("./reader.js").ByteReader} reader
  * @property {import("./container.js").AsogHeader} header
  * @property {import("./container.js").AsogManifest} manifest
+ * @property {import("./reader.js").AsogSource} [source] - what was opened (for openRange)
  */
 
 /**
@@ -64,6 +70,8 @@ const ARRAY_STREAMS = {
  * @property {boolean} [audio] - read the soundtrack (default true)
  * @property {AbortSignal} [signal]
  * @property {number} [yieldMs] - longest stretch of decoding between yields to the event loop (default 25)
+ * @property {import("./reader.js").ByteReader} [reader] - decodeShared / decodeSegment: read from this reader
+ *   instead of the file's (e.g. one from openRange on the segment's bytes)
  */
 
 /**
@@ -82,6 +90,7 @@ const ARRAY_STREAMS = {
  * @property {{ mime: string, data: Uint8Array } | null} audio - the soundtrack file
  * @property {{ fileBytes: number, decodeMs: number, halfOverflow: number }} stats - halfOverflow: motion values
  *   beyond the float16 range, clamped to +-65504
+ * @property {number} [segment] - decodeSegment: the segment's index
  */
 
 /**
@@ -95,7 +104,7 @@ export async function openAsog(source, { onProgress, fetchOptions } = {}) {
     try {
         const header = parseHeader(await reader.read(0, HEADER_SIZE));
         const manifest = parseManifest(await reader.read(header.manifestOffset, header.manifestLength));
-        return { reader, header, manifest };
+        return { reader, header, manifest, source };
     } catch (e) {
         reader.cancel();
         throw e;
@@ -113,25 +122,134 @@ export async function decodeAsog(source, options = {}) {
         ? /** @type {AsogFile} */ (source)
         : await openAsog(/** @type {import("./reader.js").AsogSource} */ (source), options);
     try {
-        return await decodeFile(file, options);
+        return file.manifest.version === 2 ? await decodeSegmented(file, options) : await decodeFile(file, options);
     } finally {
         file.reader.cancel();
     }
 }
 
 /**
+ * v2: decodes the shared tables (the SH palette, emitted as `sh_centroids`) and the soundtrack. They come
+ * first in the payload, right after the manifest.
+ * @param {AsogFile} file - from openAsog()
+ * @param {AsogDecodeOptions} [options]
+ * @returns {Promise<AsogData>} count 0; sog.sh_centroids, audio
+ */
+export async function decodeShared(file, options = {}) {
+    if (file.manifest.version !== 2) throw new Error("asog: decodeShared needs a v2 file");
+    return decodeFile(file, options, { count: 0, streams: file.manifest.streams });
+}
+
+/**
+ * v2: decodes segment `index` (manifest.segments) into an AsogData of its own: `count` splats, SOG and
+ * motion arrays for them alone (no sh_centroids: decodeShared), the global clip table (the flags hold
+ * global clip indices). Reads from `options.reader` or the file's reader.
+ * @param {AsogFile} file - from openAsog()
+ * @param {number} index
+ * @param {AsogDecodeOptions} [options]
+ * @returns {Promise<AsogData>}
+ */
+export async function decodeSegment(file, index, options = {}) {
+    const seg = file.manifest.segments?.[index];
+    if (!seg) throw new Error(`asog: no segment ${index}`);
+    const data = await decodeFile(file, { ...options, audio: false }, { count: seg.count, streams: seg.streams, required: true });
+    data.segment = index;
+    return data;
+}
+
+/** Element offset of splat i in each array (texels × 4 channels, centres × 3). */
+const ROW_ELEMENTS = { means_l: 4, means_u: 4, quats: 4, scales: 4, sh0: 4, sh_labels: 4, motionA: 4, motionB: MOTION_B_TEXELS * 4, centers: 3 };
+
+/**
+ * A whole v2 file as one AsogData in the v1 layout: the segments' splats one after the other.
  * @param {AsogFile} file
  * @param {AsogDecodeOptions} options
  * @returns {Promise<AsogData>}
  */
-async function decodeFile({ reader, header, manifest }, { onArray, keep, audio = true, signal, yieldMs = 25 }) {
+async function decodeSegmented(file, options) {
     const t0 = performance.now();
-    const n = manifest.count;
-    const present = new Set(manifest.streams.map((s) => s.name));
-    for (const name of REQUIRED_STREAMS) {
+    const { onArray, keep, signal } = options;
+    const shared = await decodeShared(file, { audio: options.audio, signal, yieldMs: options.yieldMs });
+    const n = file.manifest.count;
+    /** @type {Record<string, any>} */
+    const arrays = {};
+    let base = 0, halfOverflow = 0, info = null;
+    for (let k = 0; k < file.manifest.segments.length; k++) {
+        const part = await decodeSegment(file, k, { signal, yieldMs: options.yieldMs });
+        info ??= { sog: sogTextureSize(n), motion: motionTextureRows(n), shBands: part.shBands, clips: part.clips };
+        const parts = { ...part.sog, motionA: part.motion.A, motionB: part.motion.B, centers: part.centers };
+        for (const [name, per] of Object.entries(ROW_ELEMENTS)) {
+            const src = parts[name];
+            if (!src) continue;
+            arrays[name] ??= new src.constructor(name === "centers" ? n * 3
+                : name === "motionA" ? MOTION_TEX_WIDTH * info.motion.rowsA * 4
+                : name === "motionB" ? MOTION_TEX_WIDTH * info.motion.rowsB * 4
+                : info.sog.width * info.sog.height * 4);
+            arrays[name].set(src.subarray(0, part.count * per), base * per);
+            free(src);
+        }
+        halfOverflow += part.stats.halfOverflow;
+        base += part.count;
+    }
+    arrays.sh_centroids = shared.sog.sh_centroids;
+    const { width, height } = info?.sog ?? sogTextureSize(n);
+    const { rowsA, rowsB } = info?.motion ?? motionTextureRows(n);
+    /** @type {AsogData} */
+    const result = {
+        manifest: file.manifest, header: file.header, count: n, duration: shared.duration, shBands: shared.shBands,
+        sog: { width, height, shWidth: shared.sog.shWidth, shHeight: shared.sog.shHeight },
+        motion: { width: MOTION_TEX_WIDTH, rowsA, rowsB },
+        clips: shared.clips, centers: null, audio: shared.audio,
+        stats: { fileBytes: shared.stats.fileBytes, decodeMs: 0, halfOverflow },
+    };
+    const keepSet = keep ? new Set(keep) : null;
+    /** @type {Record<string, [number, number]>} */
+    const dims = {
+        means_l: [width, height], means_u: [width, height], quats: [width, height], scales: [width, height],
+        sh0: [width, height], sh_labels: [width, height], sh_centroids: [shared.sog.shWidth, shared.sog.shHeight],
+        motionA: [MOTION_TEX_WIDTH, rowsA], motionB: [MOTION_TEX_WIDTH, rowsB], centers: [n, 1],
+    };
+    for (const [name, data] of Object.entries(arrays)) {
+        if (!data) continue;
+        const [w, h] = dims[name];
+        if (onArray) await onArray(/** @type {AsogArrayName} */ (name), data, { width: w, height: h, format: ARRAY_FORMATS[name] });
+        if (keepSet && !keepSet.has(name)) free(data);
+        else if (name === "motionA") result.motion.A = data;
+        else if (name === "motionB") result.motion.B = data;
+        else if (name === "centers") result.centers = data;
+        else result.sog[name] = data;
+    }
+    result.stats.decodeMs = performance.now() - t0;
+    return result;
+}
+
+/**
+ * Does the file have SH degree 1-3 (a palette and per-splat labels)?
+ * @param {import("./container.js").AsogManifest} manifest
+ */
+function fileHasSH(manifest) {
+    const names = new Set([...manifest.streams, ...(manifest.segments?.[0]?.streams ?? [])].map((s) => s.name));
+    return !!manifest.shN && names.has("shlabels") && names.has("shpalette");
+}
+
+/**
+ * Decodes a part of a file: by default the whole v1 file; a v2 file's shared streams or one segment.
+ * The arrays made of the part's streams are emitted (onArray) as soon as they are complete.
+ * @param {AsogFile} file
+ * @param {AsogDecodeOptions} options
+ * @param {{ count: number, streams: import("./container.js").AsogStreamDesc[], required?: boolean }} [part]
+ * @returns {Promise<AsogData>}
+ */
+async function decodeFile(file, { onArray, keep, audio = true, signal, yieldMs = 25, reader = file.reader }, part) {
+    const { header, manifest } = file;
+    const t0 = performance.now();
+    part ??= { count: manifest.count, streams: manifest.streams, required: true };
+    const n = part.count;
+    const present = new Set(part.streams.map((s) => s.name));
+    for (const name of part.required ? REQUIRED_STREAMS : []) {
         if (!present.has(name)) throw new Error(`asog: the file has no "${name}" stream`);
     }
-    const hasSH = !!manifest.shN && present.has("shlabels") && present.has("shpalette");
+    const hasSH = fileHasSH(manifest);
 
     const { width, height } = sogTextureSize(n);
     const { rowsA, rowsB } = motionTextureRows(n);
@@ -171,7 +289,7 @@ async function decodeFile({ reader, header, manifest }, { onArray, keep, audio =
     const keepSet = keep ? new Set(keep) : null;
     const remaining = {};
     for (const [name, streams] of Object.entries(ARRAY_STREAMS)) {
-        if (hasSH || !name.startsWith("sh_")) remaining[name] = streams.length;
+        if ((hasSH || !name.startsWith("sh_")) && streams.every((st) => present.has(st))) remaining[name] = streams.length;
     }
     const decoded = new Set();
 
@@ -332,7 +450,7 @@ async function decodeFile({ reader, header, manifest }, { onArray, keep, audio =
         },
     };
 
-    for (const s of [...manifest.streams].sort((a, b) => a.byteOffset - b.byteOffset)) {
+    for (const s of [...part.streams].sort((a, b) => a.byteOffset - b.byteOffset)) {
         if (signal?.aborted) throw signal.reason ?? new Error("asog: aborted");
         const decode = decoders[s.name];
         if (!decode || (!hasSH && (s.name === "shlabels" || s.name === "shpalette"))) continue;
@@ -352,7 +470,7 @@ async function decodeFile({ reader, header, manifest }, { onArray, keep, audio =
         await complete(s.name);
     }
 
-    if (manifest.audio && audio) {
+    if (manifest.audio && audio && (manifest.version === 1 || n === 0)) {
         if (signal?.aborted) throw signal.reason ?? new Error("asog: aborted");
         const data = await reader.read(header.payloadOffset + manifest.audio.byteOffset, manifest.audio.byteLength);
         result.audio = { mime: manifest.audio.mime, data };

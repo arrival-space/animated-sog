@@ -111,6 +111,12 @@ function showInfo() {
     if (p?.stats) {
         lines[0] = `${p.numSplats.toLocaleString("en")} splats · ${(p.stats.fileBytes / 1e6).toFixed(1)} MB · loaded in ${Math.round(p.stats.loadMs)} ms`
             + ` (decode ${Math.round(p.stats.decodeMs)} ms) · ${fps} fps · ${viewer.device}`;
+        if (p.segmented) {
+            const r = p.resident;
+            lines.push(`streaming ${p.manifest.segments.length} segments${p.ranges ? " (Range)" : ""}: first frame after `
+                + `${(p.stats.firstFrameBytes / 1e6).toFixed(1)} MB · holding ${r.segments.length} (${r.splats.toLocaleString("en")} splats)`
+                + `${r.loading.length ? ` · loading ${r.loading.join(", ")}` : ""}${p.streamError ? ` · ${p.streamError.message}` : ""}`);
+        }
     }
     info.textContent = lines.join("\n");
 }

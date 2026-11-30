@@ -1,4 +1,4 @@
-# Animated SOG (`.asog`) — format v1
+# Animated SOG (`.asog`) — format v1 and v2
 
 An `.asog` file is a 4D Gaussian splat clip: a set of 3D Gaussians, each with a short life in time and a
 rigid-body motion over that life, plus an optional soundtrack. The motion model is TRiGS
@@ -7,6 +7,9 @@ attributes are stored the way SOG v2 stores them, so a renderer that reads SOG c
 with only the motion added.
 
 All numbers are little-endian. "Splat" and "Gaussian" mean the same thing.
+
+Version 2 (section 8) holds the same data split into segments that a player can download, show and free
+one at a time, for long clips; sections 1–7 describe version 1 and everything the two versions share.
 
 ## 1. Container
 
@@ -30,7 +33,7 @@ order a decoder needs them (section 3.2), so a file can be decoded while it down
 
 ```jsonc
 {
-  "format": "asog", "version": 1,
+  "format": "asog", "version": 1,       // 2: streaming segments (section 8)
   "count": 900946,                       // number of splats
   "timeline": { "frameRate": 30, "durationSeconds": 7.1, ... },
   "clips": [ { "global": {...}, "local": {...}, "render": {...} } ],   // section 5
@@ -149,6 +152,10 @@ the clip in its flags. Per clip, from the TRiGS timeline exporter:
   the clip fades over the fade length. v1 players always use smoothstep; `render.fadeCurve` (Open4DGS can
   export `linear`) is not honoured in v1.
 
+Clips may overlap in time, and a clip may hold only static or only dynamic splats. A background that every
+clip shares is therefore a clip of its own: static splats only, active over the whole timeline, no fades;
+the other clips carry only what moves and cross-fade over it.
+
 Players loop `t` over `timeline.durationSeconds`. The reference player derives `t` from a shared clock
 (`(serverTime mod duration)`) so every viewer sees the same frame.
 
@@ -163,3 +170,64 @@ until the clip wraps. The reference players seek when the two drift more than 60
 
 Positions are in the source's units (metres for the files we make) in TRiGS/COLMAP orientation: **y down**.
 Players rotate the clip 180° about z to show it y up.
+
+## 8. Streaming segments (v2)
+
+A v1 file is one set of streams: a player has the whole file before it can show a frame, and holds every
+splat of every clip. Version 2 groups the splats into **segments** that are self-contained apart from the
+tables every segment shares, with an index at the start of the file, so a player can start after the first
+segments, download ahead while it plays (front to back, or each segment by an HTTP Range request) and free
+what has played. The streams, their coding (3.1), the dequantisation (3.3, 4.2) and the clips (5) are those
+of v1; only their grouping in the file changes.
+
+### 8.1 Segments
+
+- A segment holds every splat of one or more clips; every clip is in exactly one segment. The reference
+  encoder puts the clips that are active over the whole timeline (`activeTimeStart` ≤ 0 and `activeTimeEnd`
+  ≥ `durationSeconds`, e.g. a background shared by all clips, see 5) in the first segment and every other
+  clip in a segment of its own, in the order of their active start.
+- The manifest's quantisation tables (`means`, `scales`, `sh0`, `shN`, `mu`, `logsigma`, `motion`) and its
+  `clips` are shared by all segments. `flags` hold the clip's index in the manifest's `clips`.
+- The SH palette is shared: `shpalette` is one stream for the whole file and every segment's `shlabels`
+  index it.
+
+### 8.2 Manifest and payload
+
+```jsonc
+{
+  "format": "asog", "version": 2,
+  "count": 3026537,                      // splats in all segments
+  ...                                    // timeline, clips, quantisation tables, audio: as v1
+  "streams": [ { "name": "shpalette", ... } ],   // the shared streams only
+  "segments": [
+    { "clips": [0], "count": 146537, "timeStart": 0, "timeEnd": 30.5,
+      "byteOffset": 2945312, "byteLength": 2102076,
+      "streams": [ { "name": "means", "count": 146537, ... }, ... ] }   // 3.2 without shpalette
+  ]
+}
+```
+
+- A segment's `streams` are every per-splat stream of 3.2 (all but `shpalette`), each `count` rows of the
+  segment's `count`, in the order of 3.2. Their `byteOffset`s are relative to `payloadOffset`, as in v1, and
+  they lie within the segment's own range `[byteOffset, byteOffset + byteLength)`: one Range request fetches
+  a segment.
+- `timeStart` / `timeEnd`: the earliest active start and the latest active end of the segment's clips. Its
+  splats have weight 0 outside `[timeStart, timeEnd)`.
+- Payload order: the shared streams, the soundtrack, then the segments in the order of the index. The
+  manifest (the index) comes first, so a reader learns every segment's bytes and times from the first bytes
+  of the file; a front-to-back reader gets the soundtrack before the segments.
+
+### 8.3 Decoding and playing
+
+A segment decodes like a v1 file of `count` splats made of the segment's streams and the shared palette.
+The segments' splats one after the other, in the order of the index, are the file's splats; a decoder that
+wants one splat set (the reference `read`) concatenates them. A v1 file converts to v2 without
+re-quantising (`asog segment`): the same integers, split by segment, each segment keeping the splat order.
+
+A player that holds only what it shows needs segment `k` at loop time `t` while
+`timeStart ≤ t < timeEnd`; the time until it is needed is `(timeStart − t) mod durationSeconds`. The clock,
+the clip fades and the motion are unchanged, so a segment that is shown renders exactly as the same splats
+of the v1 file. The reference player (`AsogPlayer`) keeps the segments needed within 4 s, adds a segment to
+the scene 0.5 s before it starts and frees it when it has played; it fetches segments by Range requests
+when the server answers `Range: bytes=0-` with 206, and otherwise reads the file front to back, downloading
+it again when the loop wraps.

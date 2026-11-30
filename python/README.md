@@ -16,7 +16,8 @@ Install torch from the [PyTorch index](https://pytorch.org/get-started/locally/)
 ## Command line
 
 ```
-asog encode clip.trigsbin clip.asog [--audio sound.mp3]
+asog encode clip.trigsbin clip.asog [--audio sound.mp3] [--streaming]
+asog segment clip.asog clip_v2.asog
 asog info clip.asog
 asog check clip.trigsbin clip.asog
 asog flipbook stage|train|flip|export|encode|evaluate|run ...
@@ -36,11 +37,16 @@ asog flipbook stage|train|flip|export|encode|evaluate|run ...
 | `--shk` | 65536 | largest SH palette (about one entry per 16 splats) |
 | `--level` | 9 | zlib level |
 | `--audio` | | sound file embedded after the streams; players loop it with the clip |
+| `--streaming` | off | write format v2: one segment per clip, the clips that run over the whole timeline in one base segment ([format.md](../docs/format.md) section 8), for long clips players stream and free as they play |
 
 Measured on Charlie (900k splats): 28.9 MB from 319 MB, 45.3 dB mean over 6 views against the original
 with SH; `--qp 0.5 --prune 0`: 47.8 MB, 46.6 dB. Pruning beyond 40% loses visible detail.
 
-`asog info` prints the manifest summary and each stream's size; `asog check` re-derives the encoder's splat
+`asog segment` rewrites a v1 file as v2 without re-encoding: the same quantised splats, split into segments
+(a 30 s, 17-clip file: 89.7 MB v1, 88.7 MB v2, 37 s). Files are v1 by default because the arrival.space
+player reads only v1 so far.
+
+`asog info` prints the manifest summary (v2: the segment index) and each stream's size; `asog check` re-derives the encoder's splat
 selection and order from the source and reports the errors splat by splat (centre error over each
 splat's visible life, position, rotation, scale, colour, opacity, view-dependent SH).
 
@@ -54,11 +60,13 @@ the external Open4DGS TRiGS trainer (AGPL-3.0, run as a subprocess, never import
 import asog
 
 stats = asog.encode("clip.trigsbin", "clip.asog", qp=2, prune=0.3)
-clip = asog.read("clip.asog")            # dequantised arrays: means, quats (wxyz), log_scales, sh0, shN, ...
+clip = asog.read("clip.asog")            # v1 or v2; dequantised arrays: means, quats (wxyz), log_scales, sh0, shN, ...
 frame = clip.evaluate(1.25)              # positions [n, 3], rotations [n, 4] wxyz, weights [n] at t = 1.25 s
 ```
 
 `frame.weights` is the opacity factor (clip fade × temporal weight); splats with weight 0 are not drawn.
+A v2 file reads as the segments' splats one after the other (`container.segment_rows` gives each segment's
+rows in the v1 order, `container.to_v2` converts).
 Modules: `asog.container` (header, manifest, byte-plane streams), `asog.trigs` (TRiGS runtime reader),
 `asog.encode`, `asog.decode`, `asog.motion` (the motion maths), `asog.check`, `asog.info`, `asog.flipbook`.
 

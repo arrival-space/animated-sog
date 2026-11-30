@@ -110,13 +110,21 @@ The exporter's default `--static-storage global` puts static splats in a top-lev
 cannot hold (a splat has one clip); the encoder refuses such a file. The flip-book trainer makes no static
 splats, so this does not arise here; for other checkpoints export with `--static-storage per-clip`.
 
+One background shared by several clips (windows trained against the same frozen static rows) needs no global
+group: export the static rows as a checkpoint of their own and pass it first with a range over the whole
+timeline (`--checkpoint room.pt --range 0:N:0:N`), then each window's checkpoint with only its dynamic rows.
+The file then has one static-only clip that is always on, and the windows cross-fade over it (format.md, 5).
+
 ### 5. Encode
 
 ```
 asog flipbook encode <work>/clip.trigsbin <work>/clip.asog [--audio sound.mp3]
 ```
 
-The same as `asog encode` (see the package README for the options).
+The same as `asog encode` (see the package README for the options). `--streaming` writes format v2
+(format.md section 8): one segment per window and the shared room in a base segment, which players stream
+and free as they play; use it for long clips (many windows). `asog segment clip.asog clip_v2.asog` turns an
+existing v1 file into v2 without re-encoding (the same quantised splats).
 
 ### 6. Evaluate
 

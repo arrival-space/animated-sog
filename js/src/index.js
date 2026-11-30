@@ -3,7 +3,7 @@
  * The PlayCanvas player is `animated-sog/playcanvas`.
  */
 export { ASOG_MAGIC, HEADER_SIZE, parseHeader, parseManifest, shBandsFromCoeffs } from "./core/container.js";
-export { BufferReader, StreamReader, openReader } from "./core/reader.js";
+export { BufferReader, StreamReader, openRange, openReader } from "./core/reader.js";
 export { inflate } from "./core/inflate.js";
 export { decodeChannel, decodeStream } from "./core/planes.js";
 export {
@@ -17,8 +17,9 @@ export {
 export {
     TEMPORAL_THRESHOLD, clipWeight, createMotion, evaluateCenters, evaluateSplat, quatMultiply, readMotion, temporalWeight,
 } from "./core/motion.js";
-export { decodeAsog, openAsog } from "./core/decode.js";
+export { decodeAsog, decodeSegment, decodeShared, openAsog } from "./core/decode.js";
 export { centerBounds, evaluateSplatAt, readSplat, readSplatMotion } from "./core/splats.js";
+export { isWholeTimeline, timeUntilSegment } from "./core/segments.js";
 export { sortSplats } from "./core/sort.js";
 export { sortWorkerSource } from "./core/worker.js";
 export { createPacer, free } from "./core/util.js";

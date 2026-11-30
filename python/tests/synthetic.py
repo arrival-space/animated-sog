@@ -49,8 +49,12 @@ def _group(rng: np.random.Generator, n: int, dynamic: bool, constant_twist: bool
     return g
 
 
-def make_trigsbin(path: Path, seed: int = 0) -> dict:
-    """Write the synthetic file; returns its manifest."""
+def make_trigsbin(path: Path, seed: int = 0, shared_static: bool = False) -> dict:
+    """Write the synthetic file; returns its manifest.
+
+    shared_static: the layout of a scene with one background for every clip: clip 0 holds only static
+    splats and runs over the whole timeline, clips 1 and 2 are the two seconds with only dynamic splats.
+    """
     rng = np.random.default_rng(seed)
     payload = bytearray()
 
@@ -63,19 +67,24 @@ def make_trigsbin(path: Path, seed: int = 0) -> dict:
         return out
 
     clips = []
-    for c in range(2):
-        f0 = c * FPS
-        static = _group(rng, N_STATIC // 2, False, False)
-        dynamic = _group(rng, N_DYNAMIC // 2, True, constant_twist=c == 0)
+
+    def clip(start: float, end: float, static: dict | None, dynamic: dict | None) -> None:
+        c, frames = len(clips), int(round((end - start) * FPS))
         clips.append({
             "id": f"clip_{c:04d}", "index": c,
-            "global": {"frameStart": f0, "frameEndExclusive": f0 + FPS, "activeTimeStart": c * 1.0,
-                       "activeTimeEnd": c + 1.0, "coreTimeStart": c * 1.0, "coreTimeEnd": c + 1.0},
-            "local": {"frameStart": 0, "frameEndExclusive": FPS, "timeStart": 0.0, "timeEnd": 1.0},
+            "global": {"frameStart": int(start * FPS), "frameEndExclusive": int(end * FPS), "activeTimeStart": start,
+                       "activeTimeEnd": end, "coreTimeStart": start, "coreTimeEnd": end},
+            "local": {"frameStart": 0, "frameEndExclusive": frames, "timeStart": 0.0, "timeEnd": end - start},
             "render": {"fadeInFrames": 0, "fadeOutFrames": 0, "fadeCurve": "smoothstep"},
-            "static": {"count": len(static["means"]), "tensors": tensors(static)},
-            "dynamic": {"count": len(dynamic["means"]), "tensors": tensors(dynamic)},
+            "static": {"count": len(static["means"]), "tensors": tensors(static)} if static else {"count": 0, "tensors": {}},
+            "dynamic": {"count": len(dynamic["means"]), "tensors": tensors(dynamic)} if dynamic else {"count": 0, "tensors": {}},
         })
+
+    if shared_static:
+        clip(0.0, 2.0, _group(rng, N_STATIC, False, False), None)
+    for c in range(2):
+        clip(c * 1.0, c + 1.0, None if shared_static else _group(rng, N_STATIC // 2, False, False),
+             _group(rng, N_DYNAMIC // 2, True, constant_twist=c == 0))
     manifest = {
         "format": "trigs.runtime", "version": 1,
         "semantics": {"quaternionOrder": "xyzw", "timeUnit": "seconds"},
